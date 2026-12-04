@@ -328,7 +328,7 @@
     {/if}
   {:else}
     <PageHeader title={t('playlists_view.title')} description={t('playlists_view.empty_desc')}>
-      {#snippet meta()}<span>{t('common.video_count', { count: playlist.items.length })}</span>{/snippet}
+      {#snippet meta()}<span>{t('playlists_view.count', { count: playlists.length })}</span>{/snippet}
       {#snippet actions()}<Button variant={isCreating ? 'ghost' : 'primary'} onclick={() => (isCreating = !isCreating)}>{isCreating ? t('common.cancel') : t('playlists_view.create_btn')}</Button>{/snippet}
     </PageHeader>
 
