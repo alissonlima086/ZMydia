@@ -1,4 +1,7 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Extension, Json,
@@ -227,6 +230,7 @@ struct ImportedPlaylistItem {
     availability: String,
     status: String,
     selected: bool,
+    media_id: Option<i64>,
 }
 
 fn generate_id() -> String {
@@ -360,6 +364,7 @@ fn parse_playlist_json(bytes: &[u8]) -> Result<ImportedPlaylist, String> {
             availability: availability.to_owned(),
             status: status.to_owned(),
             selected,
+            media_id: None,
         });
     }
 
@@ -416,8 +421,8 @@ async fn insert_items(
         sqlx::query(
             "INSERT INTO download_playlist_items (
                 download_playlist_id, position, youtube_id, url, title, channel_name,
-                thumbnail_url, duration_ms, availability, selected, status
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                thumbnail_url, duration_ms, availability, selected, status, media_id
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(playlist_id)
         .bind(item.position)
@@ -430,6 +435,7 @@ async fn insert_items(
         .bind(&item.availability)
         .bind(item.selected)
         .bind(&item.status)
+        .bind(item.media_id)
         .execute(&mut **transaction)
         .await?;
     }
@@ -542,6 +548,179 @@ fn internal_error(error: sqlx::Error) -> (StatusCode, String) {
         StatusCode::INTERNAL_SERVER_ERROR,
         "Não foi possível salvar a playlist".to_owned(),
     )
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct PlaylistRefreshResult {
+    queued: usize,
+    added: usize,
+}
+
+pub(crate) async fn refresh_local_playlist_endpoint(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(local_id): Path<String>,
+) -> Result<Json<PlaylistRefreshResult>, (StatusCode, String)> {
+    let source = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, source_url FROM download_playlists
+         WHERE local_playlist_id = ? AND owner_key = ?
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&local_id)
+    .bind(&user.principal_key)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?
+    .ok_or((
+        StatusCode::NOT_FOUND,
+        "Origem da playlist não encontrada".to_owned(),
+    ))?;
+    let url = parse_playlist_url(&source.1).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let imported = extract_playlist(&url.canonical, &state)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to refresh YouTube playlist");
+            (
+                StatusCode::BAD_GATEWAY,
+                "Não foi possível consultar a playlist no YouTube".to_owned(),
+            )
+        })?;
+    queue_playlist_refresh(&state.pool, &local_id, &source.0, imported.items)
+        .await
+        .map(Json)
+}
+
+async fn queue_playlist_refresh(
+    pool: &SqlitePool,
+    local_id: &str,
+    source_id: &str,
+    items: Vec<ImportedPlaylistItem>,
+) -> Result<PlaylistRefreshResult, (StatusCode, String)> {
+    // Serialize the comparison and insertion across simultaneous refresh requests.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    let mut known: HashSet<String> = sqlx::query_scalar(
+        "SELECT m.youtube_id FROM playlist_items pi
+         JOIN media m ON m.id = pi.media_id
+         WHERE pi.playlist_id = ? AND m.youtube_id IS NOT NULL
+         UNION
+         SELECT i.youtube_id FROM download_playlist_items i
+         JOIN download_playlists dp ON dp.id = i.download_playlist_id
+         WHERE dp.local_playlist_id = ? AND i.youtube_id IS NOT NULL
+           AND i.status <> 'unavailable'",
+    )
+    .bind(local_id)
+    .bind(local_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal_error)?
+    .into_iter()
+    .collect();
+
+    let mut new_items: Vec<_> = items
+        .into_iter()
+        .filter(|item| {
+            item.selected
+                && item
+                    .youtube_id
+                    .as_ref()
+                    .is_some_and(|id| known.insert(id.clone()))
+        })
+        .collect();
+    let mut result = PlaylistRefreshResult::default();
+    if new_items.is_empty() {
+        return Ok(result);
+    }
+
+    let mut position: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM (
+             SELECT position FROM playlist_items WHERE playlist_id = ?
+             UNION ALL
+             SELECT i.position FROM download_playlist_items i
+             JOIN download_playlists dp ON dp.id = i.download_playlist_id
+             WHERE dp.local_playlist_id = ?
+         )",
+    )
+    .bind(local_id)
+    .bind(local_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    for item in &mut new_items {
+        item.position = position;
+        position += 1;
+        item.media_id = sqlx::query_scalar(
+            "SELECT id FROM media WHERE youtube_id = ? AND is_available = 1 ORDER BY id LIMIT 1",
+        )
+        .bind(&item.youtube_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+        if item.media_id.is_some() {
+            item.status = "skipped_existing".to_owned();
+            result.added += 1;
+        } else {
+            result.queued += 1;
+        }
+    }
+
+    let batch_id = generate_id();
+    let inserted = sqlx::query(
+        "INSERT INTO download_playlists (
+             id, source_url, youtube_playlist_id, title, channel_name, thumbnail_url,
+             quality, format_container, target_source_id, owner_key, create_local_playlist,
+             local_playlist_id, download_profile, status, is_refresh, started_at, finished_at
+         )
+         SELECT ?, dp.source_url, dp.youtube_playlist_id, p.title, dp.channel_name, dp.thumbnail_url,
+                dp.quality, dp.format_container, dp.target_source_id, dp.owner_key, 1,
+                p.id, dp.download_profile, ?, 1, datetime('now'),
+                CASE WHEN ? = 0 THEN datetime('now') END
+         FROM download_playlists dp
+         JOIN playlists p ON p.id = dp.local_playlist_id
+         WHERE dp.id = ? AND p.id = ?",
+    )
+    .bind(&batch_id)
+    .bind(if result.queued == 0 { "completed" } else { "running" })
+    .bind(result.queued as i64)
+    .bind(source_id)
+    .bind(local_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    if inserted.rows_affected() == 0 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Origem da playlist não encontrada".to_owned(),
+        ));
+    }
+    insert_items(&mut tx, &batch_id, &new_items)
+        .await
+        .map_err(internal_error)?;
+    if result.added > 0 {
+        sqlx::query(
+            "INSERT INTO playlist_items (playlist_id, media_id, position)
+             SELECT ?, media_id, position FROM download_playlist_items
+             WHERE download_playlist_id = ? AND media_id IS NOT NULL
+             ON CONFLICT(playlist_id, media_id) DO NOTHING",
+        )
+        .bind(local_id)
+        .bind(&batch_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+        sqlx::query(
+            "UPDATE playlists SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        )
+        .bind(local_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    }
+    tx.commit().await.map_err(internal_error)?;
+    Ok(result)
 }
 
 pub(crate) async fn list_playlists_endpoint(
@@ -657,6 +836,16 @@ impl PlaylistDownloadScheduler {
              FROM download_playlists
              WHERE status = 'running'
                AND (cooldown_until IS NULL OR cooldown_until <= datetime('now'))
+               AND (
+                   is_refresh = 0 OR NOT EXISTS (
+                       SELECT 1 FROM download_playlists other
+                       WHERE other.local_playlist_id = download_playlists.local_playlist_id
+                         AND other.owner_key = download_playlists.owner_key
+                         AND other.id <> download_playlists.id
+                         AND other.status IN ('running', 'paused', 'paused_rate_limit')
+                         AND (other.created_at, other.id) < (download_playlists.created_at, download_playlists.id)
+                   )
+               )
                AND EXISTS (
                    SELECT 1 FROM download_playlist_items i
                    WHERE i.download_playlist_id = download_playlists.id
@@ -1199,9 +1388,9 @@ async fn ensure_local_playlist_for_media(
     pool: &SqlitePool,
     download_playlist_id: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    let Some((title, youtube_playlist_id, create_local_playlist)) =
-        sqlx::query_as::<_, (String, String, bool)>(
-            "SELECT title, youtube_playlist_id, create_local_playlist
+    let Some((title, youtube_playlist_id, create_local_playlist, is_refresh, local_playlist_id)) =
+        sqlx::query_as::<_, (String, String, bool, bool, Option<String>)>(
+            "SELECT title, youtube_playlist_id, create_local_playlist, is_refresh, local_playlist_id
              FROM download_playlists WHERE id = ?",
         )
         .bind(download_playlist_id)
@@ -1212,6 +1401,9 @@ async fn ensure_local_playlist_for_media(
     };
     if !create_local_playlist {
         return Ok(None);
+    }
+    if is_refresh {
+        return Ok(local_playlist_id);
     }
 
     // Reuse the local playlist linked by any previous run of the same YouTube
@@ -1242,7 +1434,7 @@ async fn ensure_local_playlist_for_media(
     sqlx::query(
         "UPDATE download_playlists
          SET local_playlist_id = ?, updated_at = datetime('now')
-         WHERE youtube_playlist_id = ? AND create_local_playlist = 1",
+         WHERE youtube_playlist_id = ? AND create_local_playlist = 1 AND is_refresh = 0",
     )
     .bind(&local_playlist_id)
     .bind(&youtube_playlist_id)
@@ -1266,11 +1458,13 @@ async fn link_media_to_local_playlist(
     sqlx::query(
         "INSERT INTO playlist_items (playlist_id, media_id, position)
          VALUES (?, ?, ?)
-         ON CONFLICT(playlist_id, media_id) DO UPDATE SET position = excluded.position",
+         ON CONFLICT(playlist_id, media_id) DO UPDATE SET position = excluded.position
+         WHERE NOT (SELECT is_refresh FROM download_playlists WHERE id = ?)",
     )
     .bind(&local_playlist_id)
     .bind(media_id)
     .bind(position)
+    .bind(download_playlist_id)
     .execute(pool)
     .await?;
     sqlx::query(
@@ -1661,6 +1855,78 @@ pub(crate) async fn cancel_playlist_item_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_only_queues_new_videos_and_keeps_the_local_order() {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO playlists (id, title) VALUES ('local', 'Playlist')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO media (id, title, youtube_id, is_available) VALUES
+                (1, 'Already in playlist', 'aaaaaaaaaaa', 1),
+                (2, 'In library', 'bbbbbbbbbbb', 1),
+                (3, 'Downloaded later', 'ccccccccccc', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO playlist_items VALUES ('local', 1, 7, datetime('now'))")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO download_playlists
+                 (id, source_url, youtube_playlist_id, title, owner_key, local_playlist_id, status)
+             VALUES ('origin', 'https://www.youtube.com/playlist?list=PLabcdefghij',
+                     'PLabcdefghij', 'Playlist', 'owner', 'local', 'completed')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE media SET is_available = 0 WHERE id = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let snapshot = || {
+            parse_playlist_json(
+                br#"{"entries":[{"id":"aaaaaaaaaaa"},{"id":"ccccccccccc"},
+                     {"id":"ccccccccccc"},{"id":"bbbbbbbbbbb"},
+                     {"id":"ddddddddddd","availability":"private"}]}"#,
+            )
+            .unwrap()
+            .items
+        };
+        let (first, second) = tokio::join!(
+            queue_playlist_refresh(&pool, "local", "origin", snapshot()),
+            queue_playlist_refresh(&pool, "local", "origin", snapshot()),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.queued + second.queued, 1);
+        assert_eq!(first.added + second.added, 1);
+
+        let (batch, position) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT download_playlist_id, position
+             FROM download_playlist_items WHERE status = 'pending'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        link_media_to_local_playlist(&pool, &batch, position, 3)
+            .await
+            .unwrap();
+        let order = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT media_id, position FROM playlist_items WHERE playlist_id = 'local'
+             ORDER BY position",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(order, [(1, 7), (3, 8), (2, 9)]);
+    }
 
     #[test]
     fn canonicalizes_playlist_urls_without_share_tracking() {

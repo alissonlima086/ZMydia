@@ -252,6 +252,9 @@
     "/api/playlists/{id}/items/{media_id}": [
       "DELETE"
     ],
+    "/api/playlists/{id}/refresh": [
+      "POST"
+    ],
     "/api/playlists/{id}/reorder": [
       "PUT"
     ],

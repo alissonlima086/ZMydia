@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { MediaItem } from './player.svelte';
   import { updateMediaNotes } from './api';
   import { parseNoteLine } from './chapters';
@@ -9,16 +10,12 @@
   let {
     media,
     onSeek,
-    isOriginalChaptersActive,
     isNotesChaptersActive,
-    hasNotesChapters,
     onNotesSaved
   }: {
     media: MediaItem;
     onSeek: (timeSec: number) => void;
-    isOriginalChaptersActive: boolean;
     isNotesChaptersActive: boolean;
-    hasNotesChapters: boolean;
     onNotesSaved?: (notes: string | null) => void;
   } = $props();
 
@@ -28,13 +25,18 @@
   let notesDraft = $state('');
   let isSavingNotes = $state(false);
   let notesErrorMessage = $state<string | null>(null);
+  const mediaId = $derived(media.id);
 
   // Sincroniza estado de anotações quando a mídia muda
   $effect(() => {
+    const currentId = mediaId;
+    const currentMedia = untrack(() => media);
+    if (currentMedia.id !== currentId) return;
     isEditingNotes = false;
-    notesDraft = media.user_notes ?? '';
+    isSavingNotes = false;
+    notesDraft = currentMedia.user_notes ?? '';
     notesErrorMessage = null;
-    if (!media.description && media.user_notes) {
+    if (!currentMedia.description && currentMedia.user_notes) {
       activeInfoTab = 'notes';
     } else {
       activeInfoTab = 'description';
@@ -69,18 +71,19 @@
   }
 
   async function handleSaveNotes() {
+    const id = mediaId;
     isSavingNotes = true;
     notesErrorMessage = null;
     try {
       const clean = notesDraft.trim();
-      const res = await updateMediaNotes(media.id, clean ? clean : null);
-      media.user_notes = res.user_notes;
+      const res = await updateMediaNotes(id, clean ? clean : null);
+      if (mediaId !== id) return;
       onNotesSaved?.(res.user_notes);
       isEditingNotes = false;
     } catch {
-      notesErrorMessage = t('notes.save_error');
+      if (mediaId === id) notesErrorMessage = t('notes.save_error');
     } finally {
-      isSavingNotes = false;
+      if (mediaId === id) isSavingNotes = false;
     }
   }
 
@@ -171,12 +174,7 @@
       <div class="notes-header-row">
         <div class="notes-header-left">
           {#if !isEditingNotes}
-            {#if isOriginalChaptersActive && hasNotesChapters}
-              <div class="notes-status-badge warning" title={t('notes.priority_hint')}>
-                <span class="material-symbols-outlined">info</span>
-                <span>{t('notes.priority_hint')}</span>
-              </div>
-            {:else if isNotesChaptersActive}
+            {#if isNotesChaptersActive}
               <div class="notes-status-badge active" title={t('notes.active_chapters_hint')}>
                 <span class="material-symbols-outlined">auto_awesome</span>
                 <span>{t('notes.active_chapters_hint')}</span>

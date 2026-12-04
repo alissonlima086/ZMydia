@@ -146,7 +146,12 @@
     const savedTab = window.localStorage.getItem('zmydia-download-manager-tab');
     if (savedTab === 'videos' || savedTab === 'playlists') activeTab = savedTab;
     startPolling();
-    return () => stopPolling();
+    const reloadPlaylists = () => void loadPlaylists();
+    window.addEventListener('playlist-downloads-changed', reloadPlaylists);
+    return () => {
+      window.removeEventListener('playlist-downloads-changed', reloadPlaylists);
+      stopPolling();
+    };
   });
 
   function startPolling() {

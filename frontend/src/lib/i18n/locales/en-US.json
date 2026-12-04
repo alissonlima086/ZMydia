@@ -309,6 +309,7 @@
     "lang_ko": "Korean"
   },
   "chapters": {
+    "start": "Start",
     "title": "In this video",
     "close": "Close chapters",
     "badge_title": "Video chapters"
@@ -325,7 +326,6 @@
     "import_description": "Import description",
     "import_description_tip": "Copy text from the original description into notes draft",
     "textarea_placeholder": "Write your notes here...\n\nTip: add timestamps to generate video chapters:\n00:03 Intro\n03:20 First part\n06:39 Conclusion",
-    "priority_hint": "The original description of this video has chapters and takes precedence in playback.",
     "active_chapters_hint": "Active chapters generated from your notes.",
     "seek_to": "Jump to {time}",
     "save_error": "Failed to save notes. Please try again."
@@ -340,6 +340,12 @@
     "close": "Close playlist"
   },
   "playlists_view": {
+    "refresh_playlist": "Update playlist",
+    "refreshing": "Checking…",
+    "refresh_error": "Could not update the playlist.",
+    "refresh_empty": "No new videos are available.",
+    "refresh_queued": "Videos queued for download: {count}.",
+    "refresh_added": "Videos added from the library: {count}.",
     "title": "Your Playlists",
     "create_btn": "Create New Playlist",
     "modal_title": "Create New Playlist",

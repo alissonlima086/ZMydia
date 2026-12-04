@@ -309,6 +309,7 @@
     "lang_ko": "Coreano"
   },
   "chapters": {
+    "start": "Início",
     "title": "Neste vídeo",
     "close": "Fechar capítulos",
     "badge_title": "Capítulos do vídeo"
@@ -325,7 +326,6 @@
     "import_description": "Importar descrição",
     "import_description_tip": "Copiar o texto da descrição original para o rascunho de anotações",
     "textarea_placeholder": "Escreva suas anotações aqui...\n\nDica: você pode adicionar timers para gerar capítulos do vídeo:\n00:03 Introdução\n03:20 Primeira parte\n06:39 Conclusão",
-    "priority_hint": "A descrição original deste vídeo possui capítulos com timers e tem prioridade na reprodução.",
     "active_chapters_hint": "Capítulos ativos gerados a partir destas anotações.",
     "seek_to": "Ir para {time}",
     "save_error": "Erro ao salvar anotações. Tente novamente."
@@ -340,6 +340,12 @@
     "close": "Fechar playlist"
   },
   "playlists_view": {
+    "refresh_playlist": "Atualizar playlist",
+    "refreshing": "Verificando…",
+    "refresh_error": "Não foi possível atualizar a playlist.",
+    "refresh_empty": "Nenhum vídeo novo disponível.",
+    "refresh_queued": "Vídeos na fila de download: {count}.",
+    "refresh_added": "Vídeos adicionados da biblioteca: {count}.",
     "title": "Suas Playlists",
     "create_btn": "Criar Nova Playlist",
     "modal_title": "Criar Nova Playlist",

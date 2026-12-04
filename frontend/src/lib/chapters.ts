@@ -33,16 +33,24 @@ export function parseTimestampToSeconds(timeStr: string): number | null {
  * Exige pelo menos 2 capítulos com o primeiro iniciando em até 5 segundos.
  */
 export function parseChapters(description: string | null | undefined, durationSec = 0): Chapter[] {
-  if (!description) return [];
+  return buildChapters(description, durationSec);
+}
+
+export function parseNotesChapters(notes: string | null | undefined, durationSec: number, startTitle: string): Chapter[] {
+  return buildChapters(notes, durationSec, startTitle);
+}
+
+function buildChapters(text: string | null | undefined, durationSec: number, startTitle?: string): Chapter[] {
+  if (!text) return [];
 
   // Regex para capturar timestamps no início da linha ou após quebra de linha:
   // Exemplos: "0:00 Intro", "[01:20] How it works", "0:22 - Mechanics"
-  const regex = /(?:^|\n)\s*(?:(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?)\s*[-–—:•|]?\s*(.+?)(?=\n|$)/g;
+  const regex = /^[ \t]*[\[(]?[ \t]*(\d{1,2}:\d{2}(?::\d{2})?)(?!\d|:\d)[ \t]*[\])]?[ \t]*[-–—:•|]?[ \t]*(.+)$/;
 
   const rawMatches: { time: number; timeFormatted: string; title: string }[] = [];
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(description)) !== null) {
+  for (const line of text.split('\n')) {
+    const match = regex.exec(line.trim());
+    if (!match) continue;
     const timeFormatted = match[1].trim();
     let rawTitle = match[2].trim();
 
@@ -50,7 +58,11 @@ export function parseChapters(description: string | null | undefined, durationSe
     rawTitle = rawTitle.replace(/^\d{1,2}:\d{2}(?::\d{2})?\s*[-–—:•|]?\s*/, '').trim();
 
     const timeSec = parseTimestampToSeconds(timeFormatted);
-    if (timeSec !== null && rawTitle) {
+    if (startTitle !== undefined && (
+      !/^(?:\d{1,2}:[0-5]\d:[0-5]\d|\d{1,2}:[0-5]\d)$/.test(timeFormatted) ||
+      (timeSec !== null && durationSec > 0 && timeSec >= durationSec)
+    )) continue;
+    if (timeSec !== null && rawTitle && !/^[-–—:•|]$/.test(rawTitle)) {
       rawMatches.push({
         time: timeSec,
         timeFormatted,
@@ -59,23 +71,17 @@ export function parseChapters(description: string | null | undefined, durationSe
     }
   }
 
-  // Validação: requer pelo menos 2 capítulos e o primeiro deve ser <= 5s
-  if (rawMatches.length < 2) return [];
-
   // Ordena cronologicamente
   rawMatches.sort((a, b) => a.time - b.time);
 
-  if (rawMatches[0].time > 5) return [];
-
   // Remove timestamps duplicados
-  const uniqueMatches: typeof rawMatches = [];
-  for (const m of rawMatches) {
-    if (!uniqueMatches.some((u) => u.time === m.time)) {
-      uniqueMatches.push(m);
-    }
+  const uniqueMatches = rawMatches.filter((match, index) => match.time !== rawMatches[index - 1]?.time);
+  const first = uniqueMatches[0];
+  if (!first) return [];
+  if (startTitle === undefined && (uniqueMatches.length < 2 || first.time > 5)) return [];
+  if (startTitle !== undefined && first.time > 0) {
+    uniqueMatches.unshift({ time: 0, timeFormatted: '0:00', title: startTitle });
   }
-
-  if (uniqueMatches.length < 2) return [];
 
   const chapters: Chapter[] = [];
   const maxDur = durationSec > 0 ? durationSec : uniqueMatches[uniqueMatches.length - 1].time + 60;
@@ -83,7 +89,7 @@ export function parseChapters(description: string | null | undefined, durationSe
   for (let i = 0; i < uniqueMatches.length; i++) {
     const curr = uniqueMatches[i];
     const next = uniqueMatches[i + 1];
-    const endTime = next ? next.time : Math.max(curr.time + 1, maxDur);
+    const endTime = next ? next.time : startTitle === undefined ? Math.max(curr.time + 1, maxDur) : maxDur;
 
     chapters.push({
       id: i + 1,

@@ -1,13 +1,14 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    auth::AuthenticatedUser,
     catalog::{MEDIA_SELECT_COLUMNS, MediaDbRow, MediaItem, fetch_tags_for_media},
     web::AppState,
 };
@@ -45,6 +46,8 @@ pub struct PlaylistDetail {
     pub created_at: String,
     pub updated_at: String,
     pub items: Vec<MediaItem>,
+    pub can_refresh: bool,
+    pub refresh_in_progress: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,10 +262,19 @@ pub(crate) async fn create_playlist(
 pub(crate) async fn get_playlist(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Extension(user): Extension<AuthenticatedUser>,
 ) -> Result<Json<PlaylistDetail>, StatusCode> {
-    let playlist = sqlx::query_as::<_, (String, String, Option<String>, String, String)>(
-        "SELECT id, title, description, created_at, updated_at FROM playlists WHERE id = ?",
+    let playlist = sqlx::query_as::<_, (String, String, Option<String>, String, String, bool, bool)>(
+        "SELECT id, title, description, created_at, updated_at,
+                EXISTS(SELECT 1 FROM download_playlists dp
+                       WHERE dp.local_playlist_id = p.id AND dp.owner_key = ?),
+                EXISTS(SELECT 1 FROM download_playlists dp
+                       WHERE dp.local_playlist_id = p.id AND dp.owner_key = ?
+                         AND dp.is_refresh = 1 AND dp.status IN ('running', 'paused', 'paused_rate_limit'))
+         FROM playlists p WHERE id = ?",
     )
+    .bind(&user.principal_key)
+    .bind(&user.principal_key)
     .bind(&id)
     .fetch_optional(&state.pool)
     .await
@@ -305,6 +317,8 @@ pub(crate) async fn get_playlist(
         created_at: playlist.3,
         updated_at: playlist.4,
         items,
+        can_refresh: playlist.5,
+        refresh_in_progress: playlist.6,
     }))
 }
 
@@ -370,22 +384,23 @@ pub(crate) async fn add_playlist_item(
     Path(id): Path<String>,
     Json(payload): Json<AddItemRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let next_pos = sqlx::query_scalar::<_, i64>(
-        "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?",
-    )
-    .bind(&id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
     sqlx::query(
         "INSERT INTO playlist_items (playlist_id, media_id, position)
-         VALUES (?, ?, ?)
+         SELECT ?, ?, COALESCE(MAX(position), -1) + 1
+         FROM (
+             SELECT position FROM playlist_items WHERE playlist_id = ?
+             UNION ALL
+             SELECT i.position FROM download_playlist_items i
+             JOIN download_playlists dp ON dp.id = i.download_playlist_id
+             WHERE dp.local_playlist_id = ? AND dp.is_refresh = 1
+         )
+         WHERE true
          ON CONFLICT(playlist_id, media_id) DO NOTHING",
     )
     .bind(&id)
     .bind(payload.media_id)
-    .bind(next_pos)
+    .bind(&id)
+    .bind(&id)
     .execute(&state.pool)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -469,6 +484,14 @@ mod tests {
     async fn favorites_and_playlists_lifecycle() {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
         let state = AppState::for_test(pool.clone());
+        let user = AuthenticatedUser {
+            id: 1,
+            username: "test".to_owned(),
+            scopes: None,
+            session_hash: None,
+            extension_origin: None,
+            principal_key: "test-user".to_owned(),
+        };
 
         // Inserir mídia
         sqlx::query("INSERT INTO media (id, title, is_available) VALUES (1, 'Video 1', 1)")
@@ -519,21 +542,30 @@ mod tests {
         .await
         .unwrap();
 
-        let detail = get_playlist(State(state.clone()), Path(created.id.clone()))
-            .await
-            .unwrap()
-            .0;
+        let detail = get_playlist(
+            State(state.clone()),
+            Path(created.id.clone()),
+            Extension(user.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(detail.items.len(), 1);
         assert_eq!(detail.items[0].id, 1);
+        assert!(!detail.can_refresh);
 
         remove_playlist_item(State(state.clone()), Path((created.id.clone(), 1)))
             .await
             .unwrap();
 
-        let detail2 = get_playlist(State(state.clone()), Path(created.id.clone()))
-            .await
-            .unwrap()
-            .0;
+        let detail2 = get_playlist(
+            State(state.clone()),
+            Path(created.id.clone()),
+            Extension(user),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(detail2.items.len(), 0);
 
         delete_playlist(State(state.clone()), Path(created.id.clone()))

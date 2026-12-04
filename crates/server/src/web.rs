@@ -495,6 +495,10 @@ pub fn router_with_runtime(
                 .delete(organize::delete_playlist),
         )
         .route(
+            "/api/playlists/{id}/refresh",
+            post(crate::download_playlists::refresh_local_playlist_endpoint),
+        )
+        .route(
             "/api/playlists/{id}/items",
             post(organize::add_playlist_item),
         )

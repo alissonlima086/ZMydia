@@ -7,7 +7,7 @@
   import IdentifyMusicModal from './IdentifyMusicModal.svelte';
   import { musicStore } from './music.svelte';
   import VideoInfoTabs from './VideoInfoTabs.svelte';
-  import { parseChapters, type Chapter } from './chapters';
+  import { parseChapters, parseNotesChapters, type Chapter } from './chapters';
   import ChaptersPanel from './ChaptersPanel.svelte';
   import { t } from './i18n/i18n.svelte';
   import PlaylistPanel from './PlaylistPanel.svelte';
@@ -36,18 +36,11 @@
   });
 
   const notesChapters = $derived.by(() => {
-    return parseChapters(player.currentMedia?.user_notes, player.duration);
+    return parseNotesChapters(player.currentMedia?.user_notes, player.duration, t('chapters.start'));
   });
 
-  const chapters = $derived.by(() => {
-    if (originalChapters.length > 0) {
-      return originalChapters;
-    }
-    return notesChapters;
-  });
-
-  const isUsingOriginalChapters = $derived(originalChapters.length > 0);
-  const isUsingNotesChapters = $derived(originalChapters.length === 0 && notesChapters.length > 0);
+  const isUsingNotesChapters = $derived(notesChapters.length > 0);
+  const chapters = $derived(isUsingNotesChapters ? notesChapters : originalChapters);
 
   const activeChapter = $derived.by(() => {
     if (chapters.length === 0) return null;
@@ -1135,9 +1128,7 @@
               <VideoInfoTabs
                 media={player.currentMedia}
                 onSeek={(timeSec) => player.seek(timeSec)}
-                isOriginalChaptersActive={isUsingOriginalChapters}
                 isNotesChaptersActive={isUsingNotesChapters}
-                hasNotesChapters={notesChapters.length > 0}
                 onNotesSaved={(updatedNotes) => {
                   player.updateCurrentMediaNotes(updatedNotes);
                 }}

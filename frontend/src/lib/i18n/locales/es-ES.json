@@ -309,6 +309,7 @@
     "lang_ko": "Coreano"
   },
   "chapters": {
+    "start": "Inicio",
     "title": "En este video",
     "close": "Cerrar capítulos",
     "badge_title": "Capítulos del video"
@@ -325,7 +326,6 @@
     "import_description": "Importar descripción",
     "import_description_tip": "Copiar el texto de la descripción original al borrador de anotaciones",
     "textarea_placeholder": "Escribe tus anotaciones aquí...\n\nConsejo: puedes agregar marcas de tiempo para generar capítulos del video:\n00:03 Introducción\n03:20 Primera parte\n06:39 Conclusión",
-    "priority_hint": "La descripción original de este video ya contiene capítulos y tiene prioridad en la reproducción.",
     "active_chapters_hint": "Capítulos activos generados a partir de estas anotaciones.",
     "seek_to": "Ir a {time}",
     "save_error": "Error al guardar las anotaciones. Inténtalo de nuevo."
@@ -340,6 +340,12 @@
     "close": "Cerrar lista"
   },
   "playlists_view": {
+    "refresh_playlist": "Actualizar lista",
+    "refreshing": "Comprobando…",
+    "refresh_error": "No se pudo actualizar la lista.",
+    "refresh_empty": "No hay videos nuevos disponibles.",
+    "refresh_queued": "Videos en la cola de descarga: {count}.",
+    "refresh_added": "Videos añadidos desde la biblioteca: {count}.",
     "title": "Tus Listas de Reproducción",
     "create_btn": "Crear Nueva Lista",
     "modal_title": "Crear Nueva Lista",

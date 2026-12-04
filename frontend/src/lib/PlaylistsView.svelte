@@ -5,6 +5,7 @@
   import { t } from './i18n/i18n.svelte';
   import Button from './ui/Button.svelte';
   import ConfirmDialog from './ui/ConfirmDialog.svelte';
+  import Notice from './ui/Notice.svelte';
   import PageHeader from './ui/PageHeader.svelte';
   import PageState from './ui/PageState.svelte';
 
@@ -25,6 +26,8 @@
     created_at: string;
     updated_at: string;
     items: MediaItem[];
+    can_refresh: boolean;
+    refresh_in_progress: boolean;
   };
 
   let playlists = $state<PlaylistSummary[]>([]);
@@ -36,6 +39,36 @@
   let newDescription = $state('');
   let confirmDeleteOpen = $state(false);
   let deleting = $state(false);
+  let refreshingId = $state<string | null>(null);
+  let refreshResult = $state<{ id: string; queued: number; added: number; error?: boolean } | null>(null);
+  const pollingId = $derived(selectedPlaylist?.refresh_in_progress ? selectedPlaylist.id : null);
+
+  $effect(() => {
+    const id = pollingId;
+    if (!id) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    async function poll() {
+      try {
+        if (document.visibilityState === 'visible') {
+          const response = await apiFetch(`/api/playlists/${id}`);
+          if (response.ok) {
+            const detail = (await response.json()) as PlaylistDetail;
+            if (!cancelled && selectedPlaylist?.id === id) selectedPlaylist = detail;
+          }
+        }
+      } catch {
+        // A transient failure can be retried on the next poll.
+      } finally {
+        if (!cancelled) timer = window.setTimeout(() => void poll(), 5000);
+      }
+    }
+    timer = window.setTimeout(() => void poll(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  });
 
   function extractPlaylistIdFromUrl(): string | null {
     if (typeof window === 'undefined') return null;
@@ -132,6 +165,27 @@
     confirmDeleteOpen = true;
   }
 
+  async function refreshCurrentPlaylist() {
+    if (!selectedPlaylist?.can_refresh || refreshingId) return;
+    const id = selectedPlaylist.id;
+    refreshingId = id;
+    refreshResult = null;
+    try {
+      const response = await apiFetch(`/api/playlists/${id}/refresh`, { method: 'POST' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const result = (await response.json()) as { queued: number; added: number };
+      refreshResult = { id, ...result };
+      if (result.queued || result.added) window.dispatchEvent(new Event('playlist-downloads-changed'));
+      if (selectedPlaylist?.id === id && (result.queued || result.added)) {
+        selectedPlaylist.refresh_in_progress = true;
+      }
+    } catch {
+      refreshResult = { id, queued: 0, added: 0, error: true };
+    } finally {
+      refreshingId = null;
+    }
+  }
+
   async function confirmDeletePlaylist() {
     if (!selectedPlaylist || deleting) return;
     deleting = true;
@@ -201,8 +255,30 @@
     <Button variant="ghost" size="sm" onclick={backToList}><span class="material-symbols-outlined icon-18" aria-hidden="true">arrow_back</span>{t('common.back')}</Button>
     <PageHeader title={playlist.title} description={playlist.description ?? undefined} eyebrow={t('playlists_view.title')}>
       {#snippet meta()}<span>{t('common.video_count', { count: playlist.items.length })}</span>{/snippet}
-      {#snippet actions()}<Button variant="primary" disabled={playlist.items.length === 0} onclick={playAll}><span class="material-symbols-outlined icon-18" aria-hidden="true">play_arrow</span>{t('playlists_view.play_all')}</Button><Button variant="danger" onclick={() => void deleteCurrentPlaylist()}>{t('playlists_view.delete_playlist')}</Button>{/snippet}
+      {#snippet actions()}
+        <Button variant="primary" disabled={playlist.items.length === 0} onclick={playAll}><span class="material-symbols-outlined icon-18" aria-hidden="true">play_arrow</span>{t('playlists_view.play_all')}</Button>
+        {#if playlist.can_refresh}
+          <Button disabled={refreshingId !== null} onclick={() => void refreshCurrentPlaylist()}>
+            <span class="material-symbols-outlined icon-18" aria-hidden="true">refresh</span>
+            {t(refreshingId === playlist.id ? 'playlists_view.refreshing' : 'playlists_view.refresh_playlist')}
+          </Button>
+        {/if}
+        <Button variant="danger" onclick={() => void deleteCurrentPlaylist()}>{t('playlists_view.delete_playlist')}</Button>
+      {/snippet}
     </PageHeader>
+
+    {#if refreshResult?.id === playlist.id}
+      <Notice tone={refreshResult.error ? 'error' : 'info'}>
+        {#if refreshResult.error}
+          {t('playlists_view.refresh_error')}
+        {:else if refreshResult.queued || refreshResult.added}
+          {#if refreshResult.queued}{t('playlists_view.refresh_queued', { count: refreshResult.queued })}{/if}
+          {#if refreshResult.added}{' '}{t('playlists_view.refresh_added', { count: refreshResult.added })}{/if}
+        {:else}
+          {t('playlists_view.refresh_empty')}
+        {/if}
+      </Notice>
+    {/if}
 
     {#if errorMessage}
       <PageState kind="error" icon="error" title={t('playlists_view.title')} description={errorMessage} />
@@ -252,7 +328,7 @@
     {/if}
   {:else}
     <PageHeader title={t('playlists_view.title')} description={t('playlists_view.empty_desc')}>
-      {#snippet meta()}<span>{t('playlists_view.count', { count: playlists.length })}</span>{/snippet}
+      {#snippet meta()}<span>{t('common.video_count', { count: playlist.items.length })}</span>{/snippet}
       {#snippet actions()}<Button variant={isCreating ? 'ghost' : 'primary'} onclick={() => (isCreating = !isCreating)}>{isCreating ? t('common.cancel') : t('playlists_view.create_btn')}</Button>{/snippet}
     </PageHeader>
 
